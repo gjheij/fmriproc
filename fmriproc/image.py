@@ -14,6 +14,46 @@ end = utils.color.END
 
 opj = os.path.join
 
+
+def grid(path):
+    img = nb.load(path)
+    if len(img.shape) not in (3, 4) or any(n < 1 for n in img.shape):
+        raise ValueError('Expected a nonempty 3D/4D image: ' + str(path))
+    if not np.isfinite(img.affine).all() or abs(np.linalg.det(img.affine[:3, :3])) < 1e-10:
+        raise ValueError('Invalid image affine: ' + str(path))
+    if not int(img.header['qform_code']) and not int(img.header['sform_code']):
+        raise ValueError('Image has no spatial coordinate code: ' + str(path))
+    return img
+
+
+def spatial_image(path):
+    """Load one spatial volume, allowing a singleton NIfTI time axis."""
+    image = grid(path)
+    if len(image.shape) == 3:
+        return image
+    if image.shape[3] == 1:
+        return image.slicer[..., 0]
+    raise ValueError(f"Expected a 3D image or 4D with one volume; got {image.shape}: {path}")
+
+
+def image_data(path):
+    image = spatial_image(path)
+    return image, image.get_fdata(dtype=np.float32)
+
+
+def save_image(values, reference, path, dtype=np.float32):
+    header = reference.header.copy()
+    header.set_data_dtype(dtype)
+    nb.save(nb.Nifti1Image(np.asarray(values, dtype=dtype), reference.affine, header), path)
+
+
+def load_on_grid(path, reference):
+    image, data = image_data(path)
+    if image.shape != reference.shape or not np.allclose(image.affine, reference.affine, rtol=0, atol=1e-4):
+        raise ValueError(f"Image does not match the run reference grid: {path}")
+    return data
+
+
 def define_mr_parameters(pars_file=None, ups=False, is_mp2rage=True):
     """define_mr_parameters
     
