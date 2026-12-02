@@ -22,6 +22,7 @@ import shutil
 import subprocess
 import tempfile
 import time
+import math
 from datetime import datetime
 from pathlib import Path
 from typing import Any, Iterable, Sequence, TextIO
@@ -31,6 +32,12 @@ import nibabel as nib
 import numpy as np
 import pandas as pd
 from bids import BIDSLayout
+
+from .image import (
+    save_image,
+    image_data,
+    load_on_grid
+)
 
 
 CONFOUND_OPTIONS: dict[str, str] = {
@@ -2051,6 +2058,7 @@ def patch_fsf(
     bold_file: str,
     disable_feat_preprocessing: bool,
     smoothing_fwhm: float,
+    run_feat_prestats: bool = False,
 ) -> None:
     """
     Patch run-specific fields in a generated first-level FEAT configuration.
@@ -2073,6 +2081,9 @@ def patch_fsf(
     smoothing_fwhm : float
         Spatial smoothing kernel in millimetres FWHM. A value of zero disables
         smoothing.
+    run_feat_prestats : bool
+        Enable FEAT pre-stats so temporal filtering and spatial smoothing can
+        be applied to the BOLD data before model fitting.
 
     Returns
     -------
@@ -2081,8 +2092,7 @@ def patch_fsf(
     Raises
     ------
     click.ClickException
-        If ``smoothing_fwhm`` is negative or the generated FSF does not contain an
-        expected output-directory setting.
+        If ``smoothing_fwhm`` is negative or a required FSF setting is missing.
 
     Notes
     -----
@@ -2098,6 +2108,15 @@ def patch_fsf(
         # FEAT spatial smoothing kernel, in mm FWHM. Zero disables smoothing.
         "set fmri(smooth)": f"set fmri(smooth) {float(smoothing_fwhm):g}",
     }
+    required_settings = {"set fmri(outputdir)"}
+
+    if run_feat_prestats:
+        prestats_settings = {
+            "set fmri(analysis)": "set fmri(analysis) 7",
+            "set fmri(filtering_yn)": "set fmri(filtering_yn) 1",
+        }
+        replacements.update(prestats_settings)
+        required_settings.update(prestats_settings)
 
     if disable_feat_preprocessing:
         replacements.update(
@@ -2135,10 +2154,10 @@ def patch_fsf(
 
         patched.append((replacement + "\n") if replacement else line)
 
-    # outputdir should always exist in a valid first-level FSF.
-    if "set fmri(outputdir)" not in found:
+    missing_settings = required_settings - found
+    if missing_settings:
         raise click.ClickException(
-            f"Generated FSF did not contain fmri(outputdir): {fsf_path}"
+            f"Generated FSF is missing required settings ({', '.join(sorted(missing_settings))}): {fsf_path}"
         )
 
     with open(fsf_path, "w", encoding="utf-8") as file:
@@ -9205,3 +9224,47 @@ def merge_feat_manifest_fragments(parts_dir: Path, output: Path, level: int) -> 
     table = table.drop_duplicates().sort_values(keys, kind="stable")
     merge_analysis_manifest(output, table, keys)
     click.echo(f"Merged {len(parts)} fragment(s), {len(table)} row(s) -> {output}")
+
+
+def cluster_inference(folder, reference, z_threshold, alpha, *, statistic="a_minus_b", two_sided=True):
+    """Apply GRF cluster inference using smoothness estimated from the fitted Z map."""
+    fsldir = os.environ.get("FSLDIR")
+    cluster = shutil.which("fsl-cluster") or (
+        str(Path(fsldir) / "bin" / "cluster") if fsldir and (Path(fsldir) / "bin" / "cluster").is_file() else None
+    )
+    smoothest = shutil.which("smoothest")
+    if not cluster or not smoothest:
+        raise ValueError("FSL smoothest and fsl-cluster are required for GRF cluster correction")
+    _, z = image_data(folder / f"{statistic}.nii.gz")
+    with tempfile.TemporaryDirectory(prefix=".grf-", dir=folder) as temporary:
+        work = Path(temporary)
+        z_path = work / "zstat.nii.gz"
+        save_image(np.where(np.isfinite(z), z, 0), reference, z_path)
+        smoothness = subprocess.run(
+            [smoothest, "-z", str(z_path), "-m", str(folder / "fit_mask.nii.gz")],
+            check=True, capture_output=True, text=True,
+        ).stdout
+        estimates = {parts[0]: parts[1] for line in smoothness.splitlines() if len(parts := line.split()) >= 2}
+        dlh = float(estimates.get("DLH", "nan"))
+        volume = int(estimates.get("VOLUME", 0))
+        if not math.isfinite(dlh) or dlh <= 0 or volume <= 0:
+            raise ValueError("FSL smoothest did not return usable DLH and VOLUME estimates")
+        signed = np.zeros(reference.shape, dtype=np.float32)
+        tails = (("positive", 1), ("negative", -1)) if two_sided else (("positive", 1),)
+        tail_alpha = alpha / len(tails)
+        for label, sign in tails:
+            save_image(np.where(np.isfinite(z), sign * z, 0), reference, z_path)
+            thresholded = work / f"{label}.nii.gz"
+            result = subprocess.run(
+                [cluster, f"--in={z_path}", f"--thresh={z_threshold}", f"--pthresh={tail_alpha}",
+                 f"--dlh={dlh}", f"--volume={volume}", f"--othresh={thresholded}", "--mm"],
+                check=True, capture_output=True, text=True, env={**os.environ, "FSLOUTPUTTYPE": "NIFTI_GZ"},
+            )
+            (folder / f"clusters_{label}.tsv").write_text(result.stdout, encoding="utf-8")
+            signed += sign * load_on_grid(thresholded, reference)
+    signed[~np.isfinite(z)] = np.nan
+    save_image(signed, reference, folder / "cluster_thresholded_z.nii.gz")
+    return {"method": "FSL GRF cluster inference", "smoothness_source": "fitted Z map",
+            "z_threshold": z_threshold, "alpha_two_sided" if two_sided else "alpha_one_sided": alpha,
+            "alpha_per_tail": tail_alpha,
+            "dlh": dlh, "volume": volume}
