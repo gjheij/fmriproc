@@ -2581,19 +2581,18 @@ if [[ $? -eq 0 ]]; then
     featreg_project_root="${DIR_DATA_HOME}"
   fi
 
-  if [[ ! -z "$FOLDS_FLAG" ]]; then
-    featreg_dir=$(echo "$FOLDS_FLAG" | sed 's/^-f //')
+  feat_level="${WHICH_MOD:-1}"
+  if [[ ! "${feat_level}" =~ ^[12]$ ]]; then
+    echo
+    print_line -
+    print_error_msg "$(basename ${0})" "spinoza_featreg" \
+      "FEAT level must be 1 or 2. Specify it with '-l <level>' (default: 1)."
+    exit 1
+  fi
+
+  if [[ -n "$FOLDS_FLAG" ]]; then
+    featreg_dir="${FOLDS_FLAG#-f }"
   else
-
-    feat_level="${WHICH_MOD:-1}"
-    if [[ ! "${feat_level}" =~ ^[12]$ ]]; then
-      echo
-      print_line -
-      print_error_msg "$(basename ${0})" "spinoza_featreg" \
-        "FEAT level must be 1 or 2. Specify it with '-l <level>' (default: 1)."
-      exit 1
-    fi
-
     featreg_dir="${featreg_project_root}/derivatives/feat/level${feat_level}"
   fi
 
