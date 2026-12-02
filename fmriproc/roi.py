@@ -8,6 +8,7 @@ import os
 import re
 import json
 import datetime
+import warnings
 import numpy as np
 import pandas as pd
 import nibabel as nb
@@ -199,6 +200,7 @@ class ExtractFromROIs():
             colnames = [None] * n_rois
 
             # --- fill the array ---
+            run_source = func if isinstance(func, str) else f"subject {subject}, run {self.run}"
             for ix, roi in enumerate(self.roi_list):
                 # 1) name
                 colnames[ix] = self.extract_run_identifier(roi, ix, sep=sep)
@@ -209,6 +211,7 @@ class ExtractFromROIs():
                 extr_dat = self.extract_data(
                     flat_func,
                     flat_roi,
+                    roi_context=f"{colnames[ix]} in {run_source}",
                     **kwargs
                 )
 
@@ -285,7 +288,8 @@ class ExtractFromROIs():
         bsl=15,
         highest=True,
         psc=True,
-        zscore=False
+        zscore=False,
+        roi_context=None,
         ):
         
         """extract_data
@@ -312,11 +316,14 @@ class ExtractFromROIs():
             Normalize to percent signal change. Default is True.
         zscore: bool, optional
             Normalize using z-scoring. Default = False
+        roi_context: str, optional
+            ROI and run identifier to include in a missing-coverage warning.
 
         Returns
         ----------
         np.ndarray
-            extracted data (either normalized or not) 
+            Extracted data, with NaN for every time point if the selected ROI
+            has no nonzero functional samples.
 
         """        
         # build mask
@@ -332,8 +339,16 @@ class ExtractFromROIs():
             mask = np.zeros_like(roi, dtype=bool)
             mask[idx] = True
 
-        # 3) extract & average timecourses
-        tc = func[mask].mean(axis=0) # shape (T,)      
+        roi_data = func[mask]
+        if not roi_data.any():
+            warnings.warn(
+                f"Skipping ROI {roi_context or 'selection'}: no nonzero BOLD samples.",
+                RuntimeWarning,
+                stacklevel=2,
+            )
+            return np.full(func.shape[1], np.nan)
+
+        tc = roi_data.mean(axis=0)
 
         if zscore:
             psc = False
