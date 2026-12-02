@@ -274,10 +274,10 @@ from fmriproc.fsl import (
 )
 @click.option(
     "--high-pass",
-    type=click.FloatRange(min=0.0, min_open=True),
+    type=click.FloatRange(min=0.0),
     default=128.0,
     show_default=True,
-    help="High-pass filter cutoff in seconds.",
+    help="High-pass filter cutoff in seconds. Use 0 to disable high-pass filtering.",
 )
 @click.option(
     "--smoothing-fwhm",
@@ -449,9 +449,9 @@ from fmriproc.fsl import (
     "--run-feat-prestats",
     is_flag=True,
     help=(
-        "Run FEAT pre-stats to apply the requested temporal filtering and spatial "
-        "smoothing to the BOLD data. By default, FEAT motion correction, slice "
-        "timing, brain extraction, and registration are still disabled."
+        "Force FEAT pre-stats even when high-pass filtering and spatial smoothing "
+        "are both disabled. A positive --high-pass or --smoothing-fwhm enables "
+        "pre-stats automatically."
     ),
 )
 @click.option(
@@ -660,6 +660,8 @@ def run_firstlevel(
         raise click.UsageError("Censoring requires the primary confound file; omit --no-confounds.")
     if censor_columns and update_contrasts:
         raise click.UsageError("Censoring changes the model and cannot be used with --update-contrasts.")
+
+    enable_feat_prestats = run_feat_prestats or high_pass > 0 or smoothing_fwhm > 0
 
     bids_dir = bids_dir.resolve()
     deriv_dir.mkdir(parents=True, exist_ok=True)
@@ -1191,7 +1193,7 @@ def run_firstlevel(
                 bold_file=bold_file,
                 disable_feat_preprocessing=disable_feat_preprocessing,
                 smoothing_fwhm=smoothing_fwhm,
-                run_feat_prestats=run_feat_prestats,
+                run_feat_prestats=enable_feat_prestats,
             )
 
             resolved_basis_name = next(iter(bases))
@@ -1201,7 +1203,7 @@ def run_firstlevel(
             click.echo(f"  BOLD:            {bold_file}")
             click.echo(f"  Events:          {events_file}")
             click.echo(f"  TR:              {this_tr:g} s")
-            click.echo(f"  FEAT pre-stats:  {'enabled' if run_feat_prestats else 'skipped'}")
+            click.echo(f"  FEAT pre-stats:  {'enabled' if enable_feat_prestats else 'skipped'}")
             click.echo(f"  High-pass:       {high_pass:g} s")
             click.echo(f"  Smoothing FWHM:  {smoothing_fwhm:g} mm")
             click.echo(
