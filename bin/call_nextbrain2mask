@@ -1,0 +1,214 @@
+#!/usr/bin/env python3
+"""Extract NextBrain labels and anatomical unions as binary NIfTI masks."""
+
+import argparse
+import re
+import shlex
+import sys
+import unicodedata
+from pathlib import Path
+
+import nibabel as nb
+import numpy as np
+from nibabel.processing import resample_from_to
+
+
+ROI_DICT = {
+    "lat": [377],
+    "bl": [216],
+    "bm": [217],
+    "cen": [277, 278],
+    "med": [279],
+    "pl": [240],
+    "aaa": [215],
+    "coa": [238],
+    "cat": [242],
+    "asta": [295],
+    "aha": [301],
+    "ahta": [320],
+    "nuc": [216, 217, 240, 277, 278, 279, 377],
+    "trans": [242, 295, 301, 320],
+    "total": [215, 216, 217, 238, 240, 242, 277, 278, 279, 295, 301, 320, 377],
+}
+
+
+def standardize_name(name):
+    """Use lowercase ASCII words separated by hyphens, preserving laterality."""
+    name = unicodedata.normalize("NFKD", name).encode("ascii", "ignore").decode()
+    name = re.sub(r"[^a-z0-9]+", "-", name.lower()).strip("-")
+    if not name:
+        raise ValueError("ROI name contains no letters or numbers")
+    return name
+
+
+def read_lut(path):
+    """Read ID/name or FreeSurfer-style ID/name/R/G/B[/A] lookup tables."""
+    labels = {}
+    for number, line in enumerate(path.read_text().splitlines(), 1):
+        fields = shlex.split(line, comments=True)
+        if not fields:
+            continue
+        try:
+            label = int(fields[0])
+        except ValueError:
+            # Allow a column-heading line, but reject malformed data below.
+            if fields[0].lower() in ("id", "index", "label"):
+                continue
+            raise ValueError(f"{path}:{number}: expected an integer label ID")
+        name_fields = fields[1:]
+        if len(name_fields) >= 4 and all(re.fullmatch(r"\d+", v) for v in name_fields[-4:]):
+            name_fields = name_fields[:-4]
+        elif len(name_fields) >= 3 and all(re.fullmatch(r"\d+", v) for v in name_fields[-3:]):
+            name_fields = name_fields[:-3]
+        if label < 0 or not name_fields:
+            raise ValueError(f"{path}:{number}: invalid label or missing name")
+        name = standardize_name(" ".join(name_fields))
+        if label in labels and labels[label] != name:
+            raise ValueError(f"{path}:{number}: conflicting names for label {label}")
+        labels[label] = name
+    if not labels:
+        raise ValueError(f"No labels found in {path}")
+    return labels
+
+
+def parse_group(value):
+    try:
+        name, values = value.split("=", 1)
+        labels = sorted(set(int(v.strip()) for v in values.split(",")))
+        if not labels or min(labels) <= 0:
+            raise ValueError()
+        return standardize_name(name), labels
+    except ValueError:
+        raise argparse.ArgumentTypeError("Use NAME=ID,ID,... with positive integer IDs")
+
+
+def load_segmentation(path, reference, target):
+    image = nb.load(path)
+    if len(image.shape) != 3:
+        raise ValueError(f"{path.name} must be a 3D segmentation")
+    data = np.asarray(image.dataobj)
+    if not np.isfinite(data).all() or np.any(data < 0) or not np.equal(data, np.rint(data)).all():
+        raise ValueError(f"{path.name} must contain finite, nonnegative integer labels")
+    if target is not None:
+        print(f"Resampling {path.name} to {reference}", flush=True)
+        image = resample_from_to(image, (target.shape[:3], target.affine), order=0)
+        data = np.asarray(image.dataobj)
+    return image, data
+
+
+def plan_masks(output, hemi, data, labels, selected, groups):
+    present = set(int(v) for v in np.unique(data)) - {0}
+    unknown = present - labels.keys()
+    if unknown:
+        print(f"Warning: hemi-{hemi}: labels missing from LUT: {sorted(unknown)}; no individual masks generated for these", file=sys.stderr)
+    individual = selected if selected is not None else sorted(present & labels.keys())
+    definitions = [(labels[v], [v]) for v in individual]
+    definitions.extend(groups.items())
+    planned = {}
+    for name, values in definitions:
+        absent = set(values) - present
+        if absent == set(values):
+            print(f"Skipping {name} (hemi-{hemi}): labels absent from output grid: {values}", flush=True)
+            continue
+        if absent:
+            print(f"Warning: {name} (hemi-{hemi}): missing labels {sorted(absent)}; using present members", file=sys.stderr)
+        ids = "+".join(f"{value:03d}" for value in values)
+        path = output / f"label-{ids}_roi-{name}_hemi-{hemi}.nii.gz"
+        planned[path] = values
+    return planned
+
+
+def main(argv=None):
+    parser = argparse.ArgumentParser(
+        description=__doc__,
+        formatter_class=argparse.RawDescriptionHelpFormatter,
+        epilog="""Examples:
+  call_nextbrain2mask /data/sub-01/nextbrain
+  call_nextbrain2mask /data/sub-01/nextbrain --mode unilateral
+  call_nextbrain2mask /data/sub-01/nextbrain --mode unilateral --hemi L
+  call_nextbrain2mask /data/sub-01/nextbrain --resample /data/bold.nii.gz
+  call_nextbrain2mask /data/sub-01/nextbrain /data/bold.nii.gz
+  call_nextbrain2mask /data/sub-01/nextbrain --labels 216 320 --no-groups
+  call_nextbrain2mask /data/sub-01/nextbrain --no-groups --group nuclei=216,217,377
+
+Reads lut.txt and writes to <nextbrain>/masks by default.
+Both (default) runs bilateral and unilateral extraction in one invocation.
+Bilateral reads seg.nii.gz and appends _hemi-bilateral.
+Unilateral reads seg.left.nii.gz and seg.right.nii.gz and appends _hemi-L
+and _hemi-R, respectively. Use --hemi L or --hemi R to extract just one side.
+Individual: label-216_roi-<lut-name>_hemi-bilateral.nii.gz
+Union:      label-277+278_roi-cen_hemi-L.nii.gz
+Names use lowercase ASCII words separated by hyphens. Background (0) is excluded.
+All built-in amygdala groups are enabled, including those commented in the example.
+--no-groups disables built-ins; repeated --group adds or overrides named groups.
+Absent labels are skipped; partially present unions are reported explicitly.
+Resampling changes the grid only: segmentation and reference must already be
+aligned in anatomical world coordinates. A 4D reference uses its spatial grid.
+""",
+    )
+    parser.add_argument("nextbrain", type=Path, help="Folder containing the NextBrain segmentations and lut.txt")
+    parser.add_argument("reference", nargs="?", type=Path, help="Optional resampling reference (as in call_fs2mask)")
+    parser.add_argument("--resample", type=Path, help="Resample each segmentation using nearest-neighbor interpolation")
+    parser.add_argument("--mode", choices=("both", "bilateral", "unilateral"), default="both", help="Extract bilateral masks, unilateral masks, or both (default: both)")
+    parser.add_argument("--hemi", choices=("L", "R"), help="Extract only this hemisphere in unilateral mode (default: both)")
+    parser.add_argument("--output-dir", type=Path, help="Default: <nextbrain>/masks")
+    parser.add_argument("--labels", nargs="+", type=int, help="Only these individual LUT labels (default: all present labels)")
+    parser.add_argument("--no-groups", action="store_true", help="Disable built-in amygdala groups")
+    parser.add_argument("--group", action="append", type=parse_group, default=[], metavar="NAME=ID,ID", help="Additional or replacement anatomical union")
+    parser.add_argument("--overwrite", action="store_true", help="Replace existing output masks")
+    args = parser.parse_args(argv)
+    if args.hemi and args.mode != "unilateral":
+        parser.error("--hemi requires --mode unilateral")
+    try:
+        if args.reference and args.resample:
+            raise ValueError("Specify either a positional reference or --resample")
+        labels = read_lut(args.nextbrain / "lut.txt")
+        selected = sorted(set(args.labels)) if args.labels is not None else None
+        if selected is not None and any(v <= 0 or v not in labels for v in selected):
+            raise ValueError("--labels must contain positive IDs defined in lut.txt")
+        groups = {} if args.no_groups else dict(ROI_DICT)
+        groups.update(args.group)
+
+        reference = args.resample or args.reference
+        target = nb.load(reference) if reference else None
+        if target is not None and len(target.shape) < 3:
+            raise ValueError("Resampling reference must have at least three dimensions")
+
+        sources = {}
+        if args.mode in ("both", "bilateral"):
+            sources["bilateral"] = "seg.nii.gz"
+        if args.mode in ("both", "unilateral"):
+            hemispheres = {"L": "seg.left.nii.gz", "R": "seg.right.nii.gz"}
+            if args.hemi:
+                hemispheres = {args.hemi: hemispheres[args.hemi]}
+            sources.update(hemispheres)
+
+        output = args.output_dir or args.nextbrain / "masks"
+        planned = {}
+        for hemi, filename in sources.items():
+            path = args.nextbrain / filename
+            image, data = load_segmentation(path, reference, target)
+            masks = plan_masks(output, hemi, data, labels, selected, groups)
+            planned.update({path: (image, data, values) for path, values in masks.items()})
+
+        if not planned:
+            raise ValueError("No selected labels are present in the output grid")
+        existing = [str(path) for path in planned if path.exists()]
+        if existing and not args.overwrite:
+            raise ValueError("Output already exists; use --overwrite: " + ", ".join(existing))
+        output.mkdir(parents=True, exist_ok=True)
+        for path, (image, data, values) in planned.items():
+            header = image.header.copy()
+            header.set_data_dtype(np.uint8)
+            header.set_intent("none")
+            mask = nb.Nifti1Image(np.isin(data, values).astype(np.uint8), image.affine, header)
+            mask.header.set_slope_inter(1, 0)
+            mask.to_filename(path)
+            print(f"Writing {path}", flush=True)
+        print(f"Done: {len(planned)} masks in {output.resolve()}", flush=True)
+    except (OSError, ValueError, nb.filebasedimages.ImageFileError) as exc:
+        parser.exit(1, f"Error: {exc}\n")
+
+
+if __name__ == "__main__":
+    main()
